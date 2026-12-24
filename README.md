@@ -2,76 +2,99 @@
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
-**Copy files between Macs at 9–15+ GB/s over Thunderbolt RDMA.**
+A drop-in, `scp`-style command-line tool for copying files, folders, and data streams between two Apple Silicon Macs at **9–15+ GB/s** over Thunderbolt. It uses Apple's native direct memory-to-memory transfers over Thunderbolt (**RDMA**, introduced in macOS 26.2) to bypass standard networking and encryption bottlenecks—moving a 43 GB folder in ~3 seconds with full data verification and zero manual network configuration. It works on any two Thunderbolt-connected Apple Silicon Macs and scales linearly on **dual Apple M5 Ultra Mac Studios linked directly with up to four Thunderbolt 5 cables**.
 
-`tbcp` is a drop-in, `scp`-style CLI for copying files, directories, and streams between two Apple Silicon Macs connected by one or more Thunderbolt cables. It uses Apple's native **RDMA over Thunderbolt** (macOS 26.2+) to bypass TCP/IP, SMB, and SSH encryption bottlenecks—transferring a 40 GB folder in ~3 seconds with full per-chunk checksum verification and zero manual network configuration.
+## Performance at a Glance
 
-> **Why not `scp`, `rsync`, or Finder/SMB?** Standard file-transfer tools run over TCP/IP and typically plateau around 300–500 MB/s over Thunderbolt. `tbcp` drives the Thunderbolt RDMA hardware directly, reaching **~9.3 GB/s per Thunderbolt 5 cable** and automatically striping across multiple cables (**up to 37.4 GB/s RAM-to-RAM** and **14–15+ GB/s disk-to-disk**).
+![tbcp Performance Comparison](docs/performance.svg)
 
----
+Standard file-transfer tools (`scp`, `rsync`, or Finder file sharing) send data through macOS's standard networking stack and typically plateau around **0.3–0.5 GB/s** over Thunderbolt. `tbcp` talks directly to the Thunderbolt hardware, reaching **9.38 GB/s per Thunderbolt 5 cable** and automatically striping across multiple cables to saturate Apple's internal SSD (**14.8 GB/s** disk-to-disk, **37.44 GB/s** memory-to-memory across four cables).
 
-## Quick Start
+| Workload | Speed | Notes |
+| --- | ---: | --- |
+| **1-Cable Memory / Disk** *(80 Gbps link, 16 GiB)* | **9.38 / 9.31 GB/s** | 1.00x baseline · 0 retransmits |
+| **2-Cable Memory / Disk** *(160 Gbps link, 16 GiB)* | **18.77 / 14.77 GB/s** | **2.00x** memory scaling · saturates internal SSD |
+| **3-Cable Memory / Disk** *(240 Gbps link, 16 GiB)* | **28.16 / 14.59 GB/s** | **3.00x** memory scaling · balanced across 3 cables |
+| **4-Cable Memory / Disk** *(320 Gbps link, 16 GiB)* | **37.44 / 14.83 GB/s** | **3.99x** memory scaling (93.6% of physical line rate) |
+| **Real 4-Cable Folder Push** *(43.3 GB multi-file directory)* | **14.20 GB/s** | **3.05 s** total across 4 cables · 0 retransmits |
+| **Real 4-Cable Push / Pull** *(9.33 GB, 39 files)* | **15.44 / 13.94 GB/s** | **0.60 s** push (19.1 GB/s peak) / **0.67 s** pull · 100% SHA-256 match |
+| **Integrity Verification Overhead** *(default vs `--no-verify`)* | **0.00 GB/s** | Parallel checksums match unverified speed (9.37 vs 9.37 GB/s) |
+| **Measured SSH / TCP Baseline** *(`tbcp bench --compare-tcp`)* | **0.04 GB/s** | ~245x slower than 1-cable `tbcp` over Thunderbolt |
 
-### What you need
+## What `tbcp` Accomplishes
+
+- **Saturates Thunderbolt 5 and Apple SSDs:** Copies multi-gigabyte projects, media libraries, datasets, and AI model weights at full hardware speed—reaching **9.3 GB/s** over a single cable and **14–15+ GB/s** real disk-to-disk over two to four cables.
+- **Zero manual network setup:** Automatically discovers directly connected Thunderbolt cables on both Macs and verifies two-way transfers before copying—no manual IP address configuration required.
+- **Automatic multi-cable striping:** Plug in 2, 3, or 4 Thunderbolt cables between two Macs and `tbcp` automatically spreads data evenly across every active link.
+- **Verified data integrity with zero speed penalty:** Checks every transferred chunk with fast parallel checksums (`XXH3-64`), automatically resends any dropped or corrupted chunk, and writes to temporary `.part` files before atomically renaming on completion.
+- **Familiar drop-in workflow:** Uses `scp`-style syntax, supports incremental syncing (`--sync` and `--checksum`), stream piping for directories with thousands of tiny files, a no-SSH direct server mode (`tbcp serve`), and automatic TCP fallback (`--fallback`).
+
+## How It Achieves These Speeds
+
+- **Direct Memory-to-Memory Transfers:** Instead of routing files through macOS's standard TCP/IP networking stack, file-sharing daemons, and SSH encryption, `tbcp` uses Apple's native Thunderbolt direct-memory library (`/usr/lib/librdma.dylib`) to move data directly between memory buffers on both Macs. SSH (or a direct TCP socket) is only used for the tiny startup handshake and file list.
+- **Overlapped Disk & Wire Pipelining:** Keeps multiple memory buffers in flight simultaneously per cable while parallel worker threads read from and write directly to the internal SSD (bypassing unnecessary OS cache copies on large files). Large files stream continuously without waiting on disk writes, while small files are packed together into shared transfers so directories full of small config or code files don't stall on per-file round-trips.
+- **Lightweight Reliability Layer:** Apple's Thunderbolt direct-memory hardware uses an ultra-fast, non-retransmitting connection mode. `tbcp` adds fast parallel checksums on every chunk (which run with zero measurable slowdown on Apple Silicon) and automatically requests retransmissions if a chunk is ever missed or corrupted.
+- **Single Portable Native Binary:** Written in Rust with a minimal C shim that loads macOS's built-in driver at runtime, compiling to a single ~1.8 MB native Apple Silicon binary with zero external runtime dependencies.
+
+<details>
+<summary>Technical details for systems engineers</summary>
+
+- **Control plane (`src/control.rs`, `src/protocol.rs`):** Length-prefixed binary/JSON framing over `ssh -T` stdio (or raw TCP in `serve` mode) handles capability negotiation, `O(files)` manifest sync, compact binary credit replenishment, and retransmit requests.
+- **Zero-copy RDMA data plane (`csrc/rdma_shim.c`, `src/transfer.rs`):** Dynamically loads `/usr/lib/librdma.dylib` via `dlopen`, packs 16 KiB-aligned slot rings into Memory Regions strictly `<= max_mr_size` (~15.6 MiB), and requests `max_send_wr = max_recv_wr = 4095` to unlock Apple `thunderboltrdma`'s full 4096-descriptor (4 KiB MTU) hardware ring (~15 MiB concurrent in-flight capacity per Queue Pair).
+- **Wire framing & receiver pool:** Uses one Unreliable Connection (UC) Queue Pair per verified cable (`IBV_WR_SEND`, 1 SGE) with fixed-size wire frames (avoiding a `thunderboltrdma` receive-queue descriptor leak when `send_len < recv_len`) and a trailing 32-byte `ChunkFooter` (`magic`, `flags`, `chunk_id`, `payload_len`, `xxh3_64`), keeping payload byte 0 strictly 16 KiB-aligned for `F_NOCACHE` `pread`/`pwrite`. A spare registered receiver buffer pool swaps completed slots out in `< 1 µs` while disk writer threads flush to storage in parallel.
+- **Retransmission:** Corrupted frames or checksum mismatches trigger an immediate negative acknowledgement (NACK); silent drops trigger a 150 ms gap/silence NACK, and the sender re-reads and retransmits missing chunks by offset.
+
+</details>
+
+## Getting Started
+
+### Requirements
 
 - **Two Apple Silicon Macs** running **macOS 26.2+** (Tahoe or newer).
-- **One or more Thunderbolt 5 (80 Gbps) cables** plugged directly between the two Macs *(Thunderbolt 4 also works when RDMA is enabled)*.
-- **Rust** (1.88+) and **Xcode Command Line Tools** (`xcode-select --install`) to build from source.
+- **One to four Thunderbolt 5 (80 Gbps) cables** plugged directly between the two Macs *(Thunderbolt 4 also works when direct memory transfers are enabled)*.
+- **Rust 1.88+** and **Xcode Command Line Tools** (`xcode-select --install`) to build from source.
 
-### 1. Enable RDMA on both Macs (one-time setup)
+### 1. One-Time macOS Setup (Both Macs)
 
 1. Shut down the Mac, then press and hold the **Power button** until *Loading startup options* appears.
-2. Select **Options**, then open **Utilities → Terminal**.
-3. Run:
+2. Open **Options → Utilities → Terminal**, run:
    ```bash
    rdma_ctl enable
    ```
-4. Reboot normally.
-5. Disable **Thunderbolt Bridge** on both Macs—macOS's software bridge intercepts Thunderbolt ports and blocks RDMA:
-   - **GUI:** **System Settings → Network → Thunderbolt Bridge → Make Inactive**
-   - **CLI:**
+3. Reboot normally.
+4. Disable **Thunderbolt Bridge** on both Macs—macOS's software bridge intercepts Thunderbolt ports and blocks direct memory transfers:
+   - **System Settings:** **Network → Thunderbolt Bridge → Make Inactive**
+   - **Or via Terminal:**
      ```bash
      sudo networksetup -setnetworkserviceenabled "Thunderbolt Bridge" off
      ```
 
-*(You do **not** need to configure IP addresses on the Thunderbolt interfaces—`tbcp` automatically discovers connected cables over IPv6 link-local addresses, or uses your existing `/30` IPv4 subnets if you already have them.)*
-
-### 2. Install `tbcp` on both Macs
-
-**With Cargo:**
+### 2. Install `tbcp` on Both Macs
 
 ```bash
+# Install directly with Cargo
 cargo install --locked --git https://github.com/dleonard00/tbcp
-```
 
-**Or build from source:**
-
-```bash
+# Or build from source
 git clone https://github.com/dleonard00/tbcp.git
-cd tbcp
-cargo build --release
-mkdir -p ~/.local/bin
-cp target/release/tbcp ~/.local/bin/tbcp
+cd tbcp && cargo build --release
+mkdir -p ~/.local/bin && cp target/release/tbcp ~/.local/bin/tbcp
 ```
 
-Make sure `~/.cargo/bin` or `~/.local/bin` is in your `PATH`, and install the binary on your second Mac as well. If you already have **Remote Login (SSH)** enabled on the second Mac (**System Settings → General → Sharing → Remote Login**), you can bootstrap it with a single `scp`:
+Ensure `~/.cargo/bin` or `~/.local/bin` is on your `PATH`. If **Remote Login (SSH)** is enabled on your second Mac (**System Settings → General → Sharing → Remote Login**), you can copy the binary over once to bootstrap it:
 
 ```bash
 ssh other-mac.local "mkdir -p ~/.local/bin"
 scp "$(which tbcp)" other-mac.local:~/.local/bin/tbcp
 ```
 
-*(Prefer not to use SSH? See [Direct TCP Mode (No SSH)](#direct-tcp-mode-no-ssh) below.)*
-
-### 3. Verify your Thunderbolt link
-
-Run `tbcp doctor` against your peer Mac (`other-mac.local` can be any Bonjour hostname, `user@host`, `~/.ssh/config` alias, or LAN IP—SSH is only used for the tiny control handshake while bulk data travels directly over Thunderbolt):
+### 3. Verify Your Thunderbolt Links
 
 ```bash
 tbcp doctor other-mac.local
 ```
 
-When everything is ready, you'll see your verified cable(s) at the bottom:
+Replace `other-mac.local` with your peer Mac's Bonjour name, `user@host`, SSH alias, or local IP address. When ready, you will see your verified direct cable(s):
 
 ```text
 === Verified Direct RDMA Links ===
@@ -80,187 +103,80 @@ When everything is ready, you'll see your verified cable(s) at the bottom:
   Ready: 1 direct RDMA rail(s), 80 Gbps aggregate physical bandwidth.
 ```
 
-### 4. Copy files
+### 4. Everyday Usage
 
 ```bash
-# Push a folder to the other Mac
+# Push a folder or single file to the other Mac
 tbcp ./my-project/ other-mac.local:~/Downloads/
-
-# Push a single file
 tbcp ./video.mov other-mac.local:~/Movies/
 
 # Pull a folder back to this Mac
 tbcp other-mac.local:~/datasets/training/ ./training/
-```
 
----
-
-## Common Workflows
-
-### Push & Pull with Trailing-Slash Semantics
-
-`tbcp` follows familiar `cp -R` / `rsync` path rules:
-
-- `tbcp ./foo other-mac.local:~/bar` — if `~/bar` **already exists**, copies into `~/bar/foo/...`; if `~/bar` **does not exist**, creates `~/bar/...`.
-- `tbcp ./foo/ other-mac.local:~/bar` *(trailing slash on source)* — always copies the **contents** of `foo` directly into `~/bar/...`.
-
-### Incremental Sync
-
-Skip files that are already up to date on the destination:
-
-```bash
-# Fast sync: skip files with matching size & modification time
+# Incremental sync (skip unchanged files by size + timestamp, or verify content hashes)
 tbcp --sync ./models/ other-mac.local:~/models/
-
-# Content-verified sync: compare XXH3-64 file hashes before skipping
 tbcp --checksum ./models/ other-mac.local:~/models/
-
-# Preview what would be transferred without writing anything
 tbcp --sync --dry-run ./models/ other-mac.local:~/models/
-```
 
-### Thousands of Tiny Files (Stream Mode)
-
-For source trees with tens of thousands of tiny files (like `node_modules` or large Git checkouts), piping `tar` into `tbcp -` avoids per-file filesystem overhead:
-
-```bash
+# Thousands of tiny files (e.g. Git repos or node_modules): stream through tar
 tar cf - ./my-repo | tbcp - other-mac.local:~/my-repo.tar
-```
 
-### Direct TCP Mode (No SSH)
-
-If you don't want to enable SSH / Remote Login, start a listener on the receiving Mac and connect directly by LAN IP or Bonjour name:
-
-```bash
-# On the receiving Mac:
-tbcp serve --listen 0.0.0.0:9876 --dir ~/incoming
-
-# On the sending Mac:
-tbcp --connect other-mac.local:9876 ./my-project/ ./
-```
-
-*(Note: `tbcp serve` uses an unauthenticated TCP control channel—use it only on trusted local networks.)*
-
-### Fallback for Non-Thunderbolt Hosts
-
-In scripts that may talk to Macs without a direct Thunderbolt cable, pass `--fallback` to drop back cleanly to TCP:
-
-```bash
-tbcp --fallback ./archive.tar remote-mac.local:~/backups/
-```
-
-### Diagnostics & Benchmarking
-
-```bash
-# Inspect local RDMA devices, capabilities, and GIDs
-tbcp devices
-
-# Check local RDMA readiness only (no peer Mac needed)
-tbcp doctor
-
-# Benchmark local NVMe SSD sequential read/write ceiling
-tbcp bench --local --size 2G
-
-# Benchmark Mac-to-Mac RDMA (RAM-to-RAM, Disk-to-Disk, and TCP comparison)
+# Benchmark your Thunderbolt links and internal SSD
 tbcp bench other-mac.local --size 4G --disk --compare-tcp
+tbcp bench --local --size 2G
 ```
 
----
+**Trailing-slash rule:** Just like `cp -R` and `rsync`, `tbcp ./foo host:~/bar` copies into `~/bar/foo/` if `~/bar` already exists, while `tbcp ./foo/ host:~/bar` (with a trailing slash) always copies the *contents* of `foo` directly into `~/bar/`.
 
-## Measured Performance
+**Don't want to use SSH?** Start a listener on the receiving Mac (`tbcp serve --listen 0.0.0.0:9876 --dir ~/incoming`) and send with `tbcp --connect other-mac.local:9876 ./my-project/ ./` *(trusted local networks only—unauthenticated control channel)*. For scripts that may target Macs without a Thunderbolt cable, add `--fallback` to drop back cleanly to TCP.
 
-### Multi-Cable Striping Scaling (Mac Studio ↔ Mac Studio, 1–4× TB5 cables, 16 GiB)
-
-| Rails | Physical Link | RAM-to-RAM | Scaling | Disk-to-Disk | Per-Rail RAM Split |
-| :---: | :---: | :---: | :---: | :---: | :--- |
-| **1** | 80 Gbps | **9.38 GB/s** | 1.00× | **9.31 GB/s** | `9.38 GB/s` |
-| **2** | 160 Gbps | **18.77 GB/s** | 2.00× | **14.77 GB/s** | `9.38, 9.38 GB/s` |
-| **3** | 240 Gbps | **28.16 GB/s** | 3.00× | **14.59 GB/s** | `9.39, 9.39, 9.39 GB/s` |
-| **4** | 320 Gbps | **37.44 GB/s** | **3.99×** | **14.83 GB/s** | `9.36, 9.36, 9.36, 9.36 GB/s` |
-
-*(All runs: 0 retransmits, full XXH3-64 per-chunk verification. 4-rail RAM reaches 93.6% of the 320 Gbps physical line rate; 2+ rails saturate the internal Apple NVMe SSD's ~14.8 GB/s sustained write ceiling.)*
-
-### Real-World Transfers & Baselines
-
-| Workload | Speed | Notes |
-| :--- | :---: | :--- |
-| **4-Rail Directory Push** (43.3 GB multi-file model directory, Mac Studio ↔ Mac Studio) | **14.20 GB/s** | 3.05s total across 4× TB5 cables, 0 retransmits |
-| **4-Rail Push / Pull** (9.33 GB, 39 files, SHA-256 verified) | **15.44 / 13.94 GB/s** | 0.60s push (19.1 GB/s peak) / 0.67s pull, 100% SHA-256 match |
-| **1-Rail Push / Pull** (9.33 GB, Mac Studio ↔ MacBook Pro) | **8.94 / 9.36 GB/s** | Plug-and-play IPv6 link-local `fe80::`, 100% SHA-256 match |
-| **XXH3-64 verification overhead** (`--no-verify` vs default) | **0.00 GB/s** | Parallel NEON XXH3 matches unverified throughput (9.37 vs 9.37 GB/s) |
-| **SSH / TCP baseline** (`--compare-tcp`, 1× TB5 host) | **0.04 GB/s** | **~245× slower** than 1-rail `tbcp` over Thunderbolt RDMA |
-
----
-
-## Key Features
-
-- **Plug-and-play cable & port discovery:** Probes active `rdma_en*` ports on both Macs (matching `/30` IPv4 subnets first, then IPv6 link-local `fe80::` and native GIDs) and verifies bidirectional RDMA traffic before transferring data.
-- **Automatic multi-cable striping:** Plug in 2, 3, or 4 Thunderbolt cables between two Macs and `tbcp` automatically discovers and stripes chunks across all of them.
-- **Data integrity by default:** Every chunk is verified end-to-end with parallel **XXH3-64** checksums (0% measurable speed penalty on Apple Silicon), missing or corrupted frames are automatically retransmitted over Apple's Unreliable Connection (UC) transport, and files are written to temporary `.part` files before atomic rename.
-- **Fast on both huge files and mixed directories:** Large files use `F_PREALLOCATE` + `F_NOCACHE` + parallel `pread`/`pwrite` workers directly into 16 KiB-aligned RDMA buffers; small files are packed into batched RDMA frames so directories full of JSON/config files don't stall on per-file round-trips.
-- **Zero runtime dependencies:** Compiles to a single ~1.8 MB native `arm64` binary that dynamically loads `/usr/lib/librdma.dylib` via `dlopen`.
-
----
-
-## Options & Tuning Flags
+<details>
+<summary>All CLI options & tuning flags</summary>
 
 | Flag | Default | Purpose |
-| :--- | :--- | :--- |
+| --- | --- | --- |
 | `--sync`, `-u` | off | Skip files with matching size and modification time |
-| `--checksum` | off | Skip files with matching XXH3-64 content hash |
+| `--checksum` | off | Skip files with matching `XXH3-64` content hash |
 | `--dry-run`, `-n` | off | Preview transfer size and skipped files without writing |
-| `--fallback` | off | Fall back to TCP if no direct RDMA cable is found |
-| `--tcp` | off | Force TCP data plane instead of RDMA |
-| `--connect <HOST:PORT>` | — | Connect to a running `tbcp serve` instance instead of using SSH |
-| `--chunk-size <SIZE>` | `1M` | Wire chunk size (`512K`, `1M`, `2M`; `1M` keeps 14 in-flight WRs in Apple's 4096-MTU ring) |
-| `--window <N>` | auto | Max in-flight RDMA chunks per rail |
-| `--max-rails <N>` | all | Limit the number of striped RDMA cables |
-| `--dev <rdma_enX,...>` | auto | Restrict to specific local RDMA device(s) |
-| `--gid-index <N>` | auto | Override GID table index |
-| `--io <auto\|direct\|buffered>` | `auto` | `auto` uses `F_NOCACHE` for large writes and buffered reads |
-| `--io-threads <N>` | `4` | Parallel disk I/O + XXH3 worker threads |
-| `--fsync` | off | Call `fsync()` before atomic rename on every file |
-| `--no-verify` | off | Skip per-chunk XXH3 verification *(benchmarking only)* |
+| `--fallback` | off | Fall back to TCP if no direct Thunderbolt link is found |
+| `--tcp` | off | Force TCP data plane instead of direct Thunderbolt transfers |
+| `--connect <HOST:PORT>` | — | Connect to a running `tbcp serve` listener instead of SSH |
+| `--chunk-size <SIZE>` | `1M` | Transfer chunk size (`512K`, `1M`, `2M`) |
+| `--window <N>` | auto | Maximum in-flight chunks per cable |
+| `--max-rails <N>` | all | Limit the number of striped Thunderbolt cables |
+| `--dev <rdma_enX,...>` | auto | Restrict to specific local Thunderbolt device(s) |
+| `--gid-index <N>` | auto | Override hardware address table index |
+| `--io <auto\|direct\|buffered>` | `auto` | `auto` uses uncached direct writes for large files and buffered reads |
+| `--io-threads <N>` | `4` | Parallel disk I/O and checksum worker threads |
+| `--fsync` | off | Flush each file to disk (`fsync`) before atomic rename |
+| `--no-verify` | off | Skip per-chunk checksum verification *(benchmarking only)* |
 | `--remote-bin <PATH>` | `tbcp` | Path to `tbcp` on the remote Mac over SSH |
 | `--ssh-opt <OPT>` | — | Extra `-o` options passed to `ssh` (repeatable) |
 | `--json` | off | Emit machine-readable JSON output (`cp`, `bench`, `doctor`, `devices`) |
 | `-q`, `--quiet` | off | Suppress progress output |
 | `-v`, `--verbose` | off | Print verbose diagnostics to stderr |
 
----
+</details>
 
-## Troubleshooting
+<details>
+<summary>Troubleshooting common setup issues</summary>
 
 - **`Thunderbolt Bridge: ACTIVE` in `tbcp doctor`:** Disable `Thunderbolt Bridge` in **System Settings → Network** on both Macs (or run `sudo networksetup -setnetworkserviceenabled "Thunderbolt Bridge" off`).
-- **`Connection refused` when using SSH:** Enable **Remote Login** on the target Mac under **System Settings → General → Sharing → Remote Login**, or use [Direct TCP Mode](#direct-tcp-mode-no-ssh) instead.
-- **`failed to read tbcp handshake from remote`:** Ensure `tbcp` is installed on the remote Mac in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`, or `/usr/local/bin` (or pass `--remote-bin /path/to/tbcp`). Also ensure your remote shell startup scripts (`.zshrc`, `.bashrc`) do not print text to stdout on non-interactive SSH logins.
-- **`ibv_create_qp failed ... max_qp=3`:** Each Apple Thunderbolt RDMA port allows 3 concurrent Queue Pairs. If a distributed compute job (e.g. MLX / exo) is holding all 3 QPs on that port, pause the job or pick another port with `--dev`.
-- **No direct cable verified:** Run `tbcp doctor <host> -v` to inspect active ports and probe results on both Macs, check that the cable is plugged directly between the two Macs (not through a dock/hub), or pass `--fallback` to transfer over TCP.
+- **`Connection refused` over SSH:** Enable **Remote Login** on the target Mac (**System Settings → General → Sharing → Remote Login**), or use `tbcp serve` + `--connect`.
+- **`failed to read tbcp handshake from remote`:** Ensure `tbcp` is installed on the remote Mac in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`, or `/usr/local/bin` (or pass `--remote-bin`), and verify that remote shell startup files (`.zshrc` / `.bashrc`) do not print text on non-interactive SSH logins.
+- **`ibv_create_qp failed ... max_qp=3`:** Each Apple Thunderbolt port supports 3 concurrent direct-memory connections. If a distributed AI workload is holding all 3 on a port, pause it or pick another port with `--dev`.
+- **No direct cable verified:** Run `tbcp doctor <host> -v` to inspect active ports on both Macs, confirm the cable is plugged directly between the Macs (not through a dock or hub), or pass `--fallback` to use TCP.
 
----
+</details>
 
 ## AI Coding Agent Skill (Optional)
 
-If you use AI coding agents (Antigravity, Codex, etc.), this repo includes [SKILL.md](./SKILL.md) so agents know when and how to invoke `tbcp` instead of `scp`/`rsync`:
+If you use an AI coding assistant that supports **agent skills**—reusable Markdown instruction files that teach an assistant when and how to invoke local tools automatically—this repository includes [`SKILL.md`](SKILL.md) so agents prefer `tbcp` over `scp` or `rsync` for Thunderbolt-connected Macs:
 
 ```bash
 mkdir -p ~/.agents/skills/tbcp
 cp SKILL.md ~/.agents/skills/tbcp/SKILL.md
 ```
-
----
-
-## Architecture Notes
-
-1. **Control plane (`src/control.rs`, `src/protocol.rs`):** Length-prefixed binary/JSON framing over `ssh -T` stdio (or raw TCP in `serve` mode). Handles capability handshake, deterministic manifest sync (`O(files)` instead of `O(chunks)`), compact binary ACK/credit replenishment, and NACK retransmit requests.
-2. **Zero-copy RDMA data plane (`csrc/rdma_shim.c`, `src/transfer.rs`):**
-   - Dynamically loads `/usr/lib/librdma.dylib` via `dlopen` so the binary stays portable across macOS SDKs.
-   - Allocates 16 KiB-aligned slot rings packed into Memory Regions strictly `<= max_mr_size` (~15.6 MiB), requesting `max_send_wr = max_recv_wr = 4095` to unlock Apple `thunderboltrdma`'s full 4096-descriptor (4 KiB MTU) hardware ring (~15 MiB concurrent in-flight capacity per QP).
-   - Uses one UC Queue Pair per verified cable (`IBV_WR_SEND`, 1 SGE) with fixed-size wire frames (avoiding a `thunderboltrdma` RQ descriptor leak when `send_len < recv_len`) and a 32-byte trailing `ChunkFooter` (`magic`, `flags`, `chunk_id`, `payload_len`, `xxh3_64`), keeping payload byte 0 strictly 16 KiB-aligned for `F_NOCACHE` `pread`/`pwrite`.
-   - The receiver keeps a spare registered buffer pool beyond the hardware RQ depth so arrived slots are swapped out of the RQ in `< 1 µs` while disk writer threads flush to NVMe in parallel.
-3. **Reliability over UC:** Corrupted frames or XXH3 mismatches trigger an immediate NACK; silent drops trigger a 150 ms gap/silence NACK. The sender transparently re-reads and retransmits missing chunks by offset.
-
----
 
 ## License
 
