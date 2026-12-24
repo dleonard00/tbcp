@@ -8,18 +8,20 @@ A drop-in, `scp`-style command-line tool for copying files, folders, and data st
 
 ![tbcp Performance Comparison](docs/performance.svg)
 
-Standard file-transfer tools (`scp`, `rsync`, or Finder file sharing) send data through macOS's standard networking stack and typically plateau around **0.3–0.5 GB/s** over Thunderbolt. `tbcp` talks directly to the Thunderbolt hardware, reaching **9.38 GB/s per Thunderbolt 5 cable** and automatically striping across multiple cables to saturate Apple's internal SSD (**14.8 GB/s** disk-to-disk, **37.44 GB/s** memory-to-memory across four cables).
+All comparisons below were measured on the same **dual Apple M5 Ultra Mac Studios** over a direct **Thunderbolt 5** link. Even over direct Thunderbolt 5 IP networking (already much faster than typical Wi-Fi or Ethernet), tuned `rsync` tops out around **0.50 GB/s**, `scp` around **0.95 GB/s**, and unencrypted raw TCP around **2.03 GB/s**. `tbcp` bypasses the networking stack completely—reaching **9.31 GB/s disk-to-disk on a single cable** (**9.8x faster than `scp`**) and automatically striping across multiple cables to saturate Apple's internal SSD (**14.83 GB/s** disk-to-disk, **37.44 GB/s** memory-to-memory across four cables).
 
-| Workload | Speed | Notes |
+| Method / Workload | Speed | vs Best Alternative |
 | --- | ---: | --- |
-| **1-Cable Memory / Disk** *(80 Gbps link, 16 GiB)* | **9.38 / 9.31 GB/s** | 1.00x baseline · 0 retransmits |
-| **2-Cable Memory / Disk** *(160 Gbps link, 16 GiB)* | **18.77 / 14.77 GB/s** | **2.00x** memory scaling · saturates internal SSD |
-| **3-Cable Memory / Disk** *(240 Gbps link, 16 GiB)* | **28.16 / 14.59 GB/s** | **3.00x** memory scaling · balanced across 3 cables |
-| **4-Cable Memory / Disk** *(320 Gbps link, 16 GiB)* | **37.44 / 14.83 GB/s** | **3.99x** memory scaling (93.6% of physical line rate) |
-| **Real 4-Cable Folder Push** *(43.3 GB multi-file directory)* | **14.20 GB/s** | **3.05 s** total across 4 cables · 0 retransmits |
-| **Real 4-Cable Push / Pull** *(9.33 GB, 39 files)* | **15.44 / 13.94 GB/s** | **0.60 s** push (19.1 GB/s peak) / **0.67 s** pull · 100% SHA-256 match |
-| **Integrity Verification Overhead** *(default vs `--no-verify`)* | **0.00 GB/s** | Parallel checksums match unverified speed (9.37 vs 9.37 GB/s) |
-| **Measured SSH / TCP Baseline** *(`tbcp bench --compare-tcp`)* | **0.04 GB/s** | ~245x slower than 1-cable `tbcp` over Thunderbolt |
+| **Tuned `rsync` over Thunderbolt 5 IP** *(8 GiB folder / file, `-aW`, AES-GCM, no compression)* | 0.50 / 0.46 GB/s | Common encrypted sync baseline |
+| **`scp` over Thunderbolt 5 IP** *(8 GiB file / folder, no compression)* | 0.95 / 0.93 GB/s | Standard drop-in copy baseline |
+| **Unencrypted Raw TCP over Thunderbolt 5 IP** *(8 GiB disk / 16 GiB memory)* | 2.03 / 1.86 GB/s | Fastest zero-encryption TCP ceiling |
+| **`tbcp` — 1 Cable** *(16 GiB memory / disk, 80 Gbps link)* | **9.38 / 9.31 GB/s** | **9.8x faster than `scp`** · **4.6x faster than raw TCP** |
+| **`tbcp` — 2 Cables** *(16 GiB memory / disk, 160 Gbps link)* | **18.77 / 14.77 GB/s** | **2.00x** memory scaling · saturates internal SSD |
+| **`tbcp` — 3 Cables** *(16 GiB memory / disk, 240 Gbps link)* | **28.16 / 14.59 GB/s** | **3.00x** memory scaling · balanced across 3 cables |
+| **`tbcp` — 4 Cables** *(16 GiB memory / disk, 320 Gbps link)* | **37.44 / 14.83 GB/s** | **15.6x faster than `scp`** · **20.1x faster than raw TCP (memory)** |
+| **Real 4-Cable Folder Push** *(43.3 GB multi-file directory)* | **14.20 GB/s** | **3.05 s total** (**28.4x faster than `rsync`**, 0 retransmits) |
+| **Real 4-Cable Push / Pull** *(9.33 GB, 39 files)* | **15.44 / 13.94 GB/s** | **0.60 s** push / **0.67 s** pull · 100% SHA-256 match |
+| **Integrity Checksum Overhead** *(default vs `--no-verify`)* | **0.00 GB/s** | Parallel checksums match unverified speed (9.37 vs 9.37 GB/s) |
 
 ## What `tbcp` Accomplishes
 
